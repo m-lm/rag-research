@@ -198,7 +198,8 @@ def test_hipporag_build_index_and_answer_roundtrip():
     idx = m.build_index(corpus)
 
     assert idx.stats["num_nodes"] >= 2
-    assert idx.stats["ner_openie_calls"] == 2 * len(corpus)
+    assert idx.stats["extraction_llm_calls"] == 2 * len(corpus)  # no cache -> all live
+    assert idx.stats["extraction_cache_hits"] == 0
     # index-phase calls = 2 LLM calls/passage (NER + OpenIE) + 1 batched embedder
     # call for the entity-synonym embeddings (Embedder records calls under "index").
     assert llm.tracker.to_dict()["index"]["calls"] == 2 * len(corpus) + 1
@@ -379,7 +380,8 @@ def test_hipporag2_build_index_and_answer_roundtrip():
     assert idx.stats["num_passage_nodes"] == len(corpus)
     assert idx.stats["num_facts"] >= 1
     assert idx.stats["num_passage_edges"] >= 1
-    assert idx.stats["ner_openie_calls"] == 2 * len(corpus)
+    assert idx.stats["extraction_llm_calls"] == 2 * len(corpus)  # no cache -> all live
+    assert idx.stats["extraction_cache_hits"] == 0
 
     # index-phase LLM calls == 2 per passage (NER + OpenIE); the embedder records
     # its own calls under "index": entity-nodes + facts + passages = 3 batches.
@@ -529,3 +531,94 @@ def test_exclude_numeric_synonyms_in_index_params():
         assert off["exclude_numeric_synonyms"] is False
         assert on["exclude_numeric_synonyms"] is True
         assert off != on
+
+
+# --------------------------------------------------------------------------- #
+# v2 reuses v1's extraction cache: with a warm cache, building hipporag2 makes
+# ZERO NER/OpenIE LLM calls (no index LLM contacted), only embedder calls.
+# --------------------------------------------------------------------------- #
+class CountingExtractLLM(LLMClient):
+    """Counts live NER/OpenIE calls; returns canned JSON. Same cfg -> same _llm_id,
+    so v1 and v2 produce identical extraction-cache keys."""
+
+    def __init__(self):
+        super().__init__(LLMConfig(label="idx", provider="deepseek", model="deepseek-flash",
+                                   temperature=0.0), UsageTracker())
+        self.live = 0
+
+    def _generate(self, prompt, system, max_tokens):
+        self.live += 1
+        u = Usage(calls=1, input_tokens=len(prompt) // 4, output_tokens=8)
+        if system and system.startswith("Your task is to extract named entities"):
+            return '{"named_entities": ["Alice", "Paris"]}', u, False
+        if system and "RDF" in system:
+            return '{"triples": [["Alice", "lives in", "Paris"]]}', u, False
+        return "Paris", u, False
+
+
+def _toy_passages():
+    from ragbench.datasets import Passage
+    return [Passage(pid=f"p{i}", title=f"T{i}", text=t) for i, t in enumerate(
+        ["Alice lives in Paris.", "Bob visited Paris last year.", "Paris is in France."])]
+
+
+def test_hipporag2_reuses_v1_extraction_cache(tmp_path):
+    from ragbench.embeddings import Embedder
+    from ragbench.methods.hipporag import HippoRAG
+    from ragbench.methods.hipporag2 import HippoRAG2
+    from ragbench.methods.hipporag import _ExtractionCache
+
+    cache = str(tmp_path / "extract.jsonl")
+    _ExtractionCache._instances.pop(cache, None)   # isolate from other tests
+    passages = _toy_passages()
+    params = {"extraction_cache": cache, "index_workers": 1}
+
+    # --- v1 build: populates the cache, makes 2 live calls per passage ---
+    v1_llm = CountingExtractLLM()
+    emb = Embedder({}, v1_llm.tracker)
+    v1 = HippoRAG(dict(params), v1_llm, emb, {})
+    idx1 = v1.build_index(passages)
+    assert v1_llm.live == 2 * len(passages)
+    assert idx1.stats["extraction_llm_calls"] == 2 * len(passages)
+    assert idx1.stats["extraction_cache_hits"] == 0
+
+    # --- v2 build on the same corpus + same cache + same index LLM id ---
+    v2_llm = CountingExtractLLM()          # fresh client; same provider/model/temp -> same key
+    v2 = HippoRAG2(dict(params), v2_llm, Embedder({}, v2_llm.tracker), {})
+    idx2 = v2.build_index(passages)
+    # the whole point: v2 contacts NO index LLM, every extraction is a cache hit
+    assert v2_llm.live == 0, "v2 should not call the index LLM when the cache is warm"
+    assert idx2.stats["extraction_llm_calls"] == 0
+    assert idx2.stats["extraction_cache_hits"] == 2 * len(passages)
+    # and it still built a real v2 graph (passage nodes + facts) from the cached triples
+    assert idx2.stats["num_passage_nodes"] == len(passages)
+    assert idx2.stats["num_facts"] >= 1
+
+
+def test_hipporag2_cache_miss_on_different_index_llm(tmp_path):
+    """Sanity guard: a different index LLM id must NOT reuse the cache (keys differ),
+    so we never silently share extractions across different index models."""
+    from ragbench.embeddings import Embedder
+    from ragbench.methods.hipporag import HippoRAG, _ExtractionCache
+    from ragbench.methods.hipporag2 import HippoRAG2
+
+    cache = str(tmp_path / "extract2.jsonl")
+    _ExtractionCache._instances.pop(cache, None)
+    passages = _toy_passages()
+    params = {"extraction_cache": cache, "index_workers": 1}
+
+    v1_llm = CountingExtractLLM()
+    HippoRAG(dict(params), v1_llm, Embedder({}, v1_llm.tracker), {}).build_index(passages)
+
+    # v2 with a DIFFERENT model id -> different keys -> all misses -> live calls
+    class OtherLLM(CountingExtractLLM):
+        def __init__(self):
+            LLMClient.__init__(self, LLMConfig(label="idx2", provider="openai",
+                                               model="gpt-4o-mini", temperature=0.0),
+                               UsageTracker())
+            self.live = 0
+    v2_llm = OtherLLM()
+    v2 = HippoRAG2(dict(params), v2_llm, Embedder({}, v2_llm.tracker), {})
+    idx = v2.build_index(passages)
+    assert v2_llm.live == 2 * len(passages)
+    assert idx.stats["extraction_cache_hits"] == 0

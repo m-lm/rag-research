@@ -208,6 +208,11 @@ class HippoRAG2(Method):
         if not passages:
             raise ValueError("HippoRAG2: empty corpus")
         t0 = time.perf_counter()
+        # Extraction is delegated to self._v1._extract, which reads the shared
+        # extraction_cache keyed by (index LLM id, prompt, max_tokens). The runner swaps
+        # self.llm to the index builder before build_index; propagate that to _v1 so the
+        # cache key matches v1's entries and a warm cache yields 0 index-LLM calls.
+        self._v1.llm = self.llm
         pid_text = {p.pid: (f"{p.title}: {p.text}" if p.title else p.text) for p in passages}
 
         parse_failures = 0
@@ -270,7 +275,10 @@ class HippoRAG2(Method):
             "num_passage_edges": len(passage_pairs),
             "num_synonym_edges": num_synonym_edges,
             "parse_failures": parse_failures,
-            "ner_openie_calls": 2 * len(passages),
+            # actual NER/OpenIE LLM calls vs extraction-cache hits (via self._v1).
+            # extraction_llm_calls == 0 means v2 reused v1's cache and contacted no index LLM.
+            "extraction_llm_calls": self._v1._extract_live,
+            "extraction_cache_hits": self._v1._extract_hits,
             "build_time_s": round(time.perf_counter() - t0, 2),
         }
         return GraphIndex2(

@@ -45,3 +45,7 @@ methods:
     seed_fallback: true
     skip_oversized: true
     sweep: {max_context_tokens: [1000, 2000, 4000]}
+  - name: hipporag2
+    extraction_cache: indexes/hipporag_extraction_cache.jsonl   # reuses v1's cache: 0 index-LLM calls
+    top_k: null
+    sweep: {max_context_tokens: [1000, 2000, 4000]}

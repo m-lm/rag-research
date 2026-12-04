@@ -291,6 +291,12 @@ class HippoRAG(Method):
         super().__init__({**self.DEFAULTS, **params}, llm, embedder, qa_cfg)
         import tiktoken
         self.tokenizer = tiktoken.get_encoding("cl100k_base")
+        # extraction LLM call accounting, so index_stats can report the ACTUAL number
+        # of NER/OpenIE calls made vs served from the extraction cache (a warm cache
+        # means 0 live calls, i.e. no index LLM was contacted).
+        self._extract_live = 0
+        self._extract_hits = 0
+        self._extract_lock = threading.Lock()
 
     def index_params(self) -> dict:
         keys = ["synonym_threshold", "exclude_date_synonyms", "exclude_numeric_synonyms",
@@ -310,23 +316,30 @@ class HippoRAG(Method):
         of paying for them again. Cached raw text is re-parsed, so parser changes apply."""
         path = self.params.get("extraction_cache")
         if not path:
+            with self._extract_lock:
+                self._extract_live += 1
             return self.llm.generate(user, system=system, max_tokens=max_tokens, phase="index")
         cache = _ExtractionCache.get(path)
         key = hashlib.sha1(json.dumps([self._llm_id(), system, user, max_tokens])
                            .encode()).hexdigest()
         raw = cache.lookup(key)
-        if raw is None:
-            for attempt in range(20):     # ride out a network drop (~10 min) before failing
-                try:
-                    raw = self.llm.generate(user, system=system, max_tokens=max_tokens,
-                                            phase="index")
-                    break
-                except Exception as e:     # noqa: BLE001
-                    if "Connection" not in type(e).__name__ or attempt == 19:
-                        raise
-                    log.warning("index LLM connection error (%s); retrying in 30s", e)
-                    time.sleep(30)
-            cache.add(key, raw)
+        if raw is not None:
+            with self._extract_lock:
+                self._extract_hits += 1
+            return raw
+        with self._extract_lock:
+            self._extract_live += 1
+        for attempt in range(20):     # ride out a network drop (~10 min) before failing
+            try:
+                raw = self.llm.generate(user, system=system, max_tokens=max_tokens,
+                                        phase="index")
+                break
+            except Exception as e:     # noqa: BLE001
+                if "Connection" not in type(e).__name__ or attempt == 19:
+                    raise
+                log.warning("index LLM connection error (%s); retrying in 30s", e)
+                time.sleep(30)
+        cache.add(key, raw)
         return raw
 
     def _extract(self, passage_text: str) -> tuple[list[str], list[tuple[str, str, str]], int]:
@@ -383,7 +396,10 @@ class HippoRAG(Method):
             "num_relation_edges": num_relation_edges,
             "num_synonym_edges": num_synonym_edges,
             "parse_failures": parse_failures,
-            "ner_openie_calls": 2 * len(passages),
+            # actual NER/OpenIE LLM calls made this build vs served from the extraction
+            # cache. extraction_llm_calls == 0 means no index LLM was contacted.
+            "extraction_llm_calls": self._extract_live,
+            "extraction_cache_hits": self._extract_hits,
             "build_time_s": round(time.perf_counter() - t0, 2),
         }
         return GraphIndex(pids=[p.pid for p in passages], nodes=nodes, node_id=node_id,

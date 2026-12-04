@@ -34,8 +34,8 @@ embedding:                         # shared by every LLM, so retrieval is held f
 # One fixed judge for every run (D2 in docs/experiment_setup.md; placeholder until decided:
 # DeepSeek is also a tested reader, so it may favour its own answers).
 judge:
-  provider: deepseek
-  model: deepseek-flash
+  provider: openai
+  model: gpt-4o-mini
   temperature: 0.0
   thinking: false
   price_input_per_m: 0.15          # verify

@@ -25,7 +25,21 @@ methods:
   - name: raptor
     top_k: null
     sweep: {max_context_tokens: [1000, 2000, 4000]}
-  # - name: hipporag
-  #   extraction_cache: indexes/hipporag_extraction_cache.jsonl
-  #   top_k: null
-  #   sweep: {max_context_tokens: [1000, 2000, 4000]}
+  - name: hipporag
+    extraction_cache: indexes/hipporag_extraction_cache.jsonl
+    top_k: null
+    sweep: {max_context_tokens: [1000, 2000, 4000]}
+  - name: hipporag2
+    extraction_cache: indexes/hipporag_extraction_cache.jsonl   # reuses v1's cache: 0 index-LLM calls
+    top_k: null
+    chunk_max_tokens: 100   # chunk-level context (articles exceed budget)
+    sweep: {max_context_tokens: [1000, 2000, 4000]}
+  - name: hipporag
+    label: hipporag_fix
+    extraction_cache: indexes/hipporag_extraction_cache.jsonl
+    top_k: null
+    node_specificity: true
+    seed_fallback: true
+    skip_oversized: true
+    chunk_max_tokens: 100
+    sweep: {max_context_tokens: [1000, 2000, 4000]}
